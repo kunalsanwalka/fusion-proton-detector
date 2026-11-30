@@ -1749,7 +1749,7 @@ def absolute_detector_response(filenameReactivity, detPos, detPhi, detSize, bend
     threeDPoints, volumeWeights, volumeDistances, _, _ = volume_weights(detPos, detPhi, detSize, bendRad, tubeAng, 
                                                                         errorLim=None,
                                                                         minParticles=200,
-                                                                        maxParticles=2000,
+                                                                        maxParticles=8000,
                                                                         cellSize=2e-2,
                                                                         makeplot=False)
     
@@ -1972,7 +1972,7 @@ def generate_detector_response(filenameEqdsk, filenameReactivity,
     
     return detResponseArr
 
-def detector_angle_optimization(detPos, detSize, bendRad, tubeAng, filenameEqdsk, makeplot=False):
+def detector_angle_optimization(detPos, detSize, bendRad, tubeAng, filenameEqdsk, makeplot=False, return_scan=False):
     """
     This function generates particle tracks for a set of detector angles and finds the best one.
 
@@ -1992,16 +1992,24 @@ def detector_angle_optimization(detPos, detSize, bendRad, tubeAng, filenameEqdsk
         Angle subtended by the collimating tube. [radians]
     filenameEqdsk : string
         Name/location of the eqdsk file.
+    makeplot : bool
+        Plot the impact parameter vs. detector angle.
+    return_scan : bool
+        Also return the scanned angles and their impact parameters.
 
     Returns
     -------
     optimalAngle : float
         Optimal angle for the detector to view the core plasma.
         Units - deg
+    angleArr : np.array
+        Only if return_scan. Detector angles that were scanned. [deg]
+    minImpactParams : np.array
+        Only if return_scan. Average impact parameter at each angle. [m]
     """
 
     # Angle array
-    angleArr = np.arange(60, 90, 2)
+    angleArr = np.arange(45, 90, 2)
     angleArrRad = (np.pi/180) * angleArr
     # Impact parameter array
     minImpactParams = np.zeros_like(angleArr, dtype=float)
@@ -2053,5 +2061,8 @@ def detector_angle_optimization(detPos, detSize, bendRad, tubeAng, filenameEqdsk
         ax.set_ylabel('Impact Parameter [m]')
 
         plt.show()
+
+    if return_scan:
+        return optimalAngle, angleArr, minImpactParams
 
     return optimalAngle

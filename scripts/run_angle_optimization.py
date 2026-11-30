@@ -35,13 +35,13 @@ optimalAngle = detector_angle_optimization(detPos, detSize, bendRad, tubeAng, fi
 
 # %% Find the optimal angle for all of the detectors
 
-filenameEqdsk = '/home/sanwalka/synthetic_proton_detector/eqdsk/wham_hts_eqdsk_for_kunal'
-# filenameEqdsk = '/mnt/n/whamdata/sanwalka/ips_runs/findGasBoxDensity/nneut_1e15_gb_1e18_NBI_800kW_ECH_0kW/simulation_results/9.000/components/eq__pleiades_3/eqdsk'
+# filenameEqdsk = '/home/sanwalka/synthetic_proton_detector/eqdsk/wham_hts_eqdsk_for_kunal'
+filenameEqdsk = '/mnt/n/whamdata/sanwalka/ips_runs/findGasBoxDensity/nneut_1e15_gb_1e18_NBI_800kW_ECH_0kW/simulation_results/9.000/components/eq__pleiades_3/eqdsk'
 
-savename = '/home/sanwalka/synthetic_proton_detector/data/optimal_angles_5cm_spacing.npz'
-savename = '/home/sanwalka/synthetic_proton_detector/data/optimal_angles_5cm_spacing_whamr.npz'
-savename = '/home/sanwalka/synthetic_proton_detector/data/optimal_angles_5cm_spacing_whamhts.npz'
-# savename = '/home/sanwalka/synthetic_proton_detector/data/optimal_angles_whamr_cdr.npz'
+# savename = '/home/sanwalka/synthetic_proton_detector/data/optimal_angles_5cm_spacing.npz'
+# savename = '/home/sanwalka/synthetic_proton_detector/data/optimal_angles_5cm_spacing_whamr.npz'
+# savename = '/home/sanwalka/synthetic_proton_detector/data/optimal_angles_5cm_spacing_whamhts.npz'
+savename = '/home/sanwalka/synthetic_proton_detector/data/optimal_angles_whamr_cdr.npz'
 
 # Positions of the detectors for the SW 12in CF flange
 # zDelta = 1.7 * 25.4 * 1e-3 # 1.7in apart
@@ -65,12 +65,17 @@ bendRad = 0.3
 tubeAng = 10 * np.pi/180
 
 optimalAngleArr = np.zeros_like(zPosArr)
+scanAngleList = []
+scanImpactList = []
 
 for i in range(len(detPosArr)):
 
     print(f'Optimizing detector {i+1} of {len(detPosArr)}')
 
-    optimalAngleArr[i] = detector_angle_optimization(detPosArr[i], detSize, bendRad, tubeAng, filenameEqdsk)
+    optimalAngleArr[i], scanAngles, scanImpacts = detector_angle_optimization(detPosArr[i], detSize, bendRad, tubeAng, filenameEqdsk,
+                                                                              return_scan=True)
+    scanAngleList.append(scanAngles)
+    scanImpactList.append(scanImpacts)
 
 # Save the full detector geometry alongside the optimal angles so that anything
 # loading this file uses the same geometry the angles were optimized for
@@ -80,17 +85,31 @@ np.savez(file = savename,
          detPosArr = detPosArr, # meters
          detSizeArr = np.full(len(zPosArr), detSize), # m^2
          bendRadArr = np.full(len(zPosArr), bendRad), # meters
-         tubeAngArr = np.full(len(zPosArr), tubeAng)) # radians
+         tubeAngArr = np.full(len(zPosArr), tubeAng), # radians
+         scanAngleArr = np.array(scanAngleList), # degrees, (nDet, nAngle)
+         scanImpactParamArr = np.array(scanImpactList)) # meters, (nDet, nAngle)
 
-# Plot the optimal angles
-fig = plt.figure(figsize=(12, 8), tight_layout=True)
-ax = fig.add_subplot(111)
+# Plot the angle scans (top) and the optimal angles (bottom), colored by z-position
+cmap = plt.get_cmap('viridis')
+norm = plt.Normalize(vmin=np.min(zPosArr), vmax=np.max(zPosArr))
+zColors = cmap(norm(zPosArr))
 
-ax.scatter(zPosArr, optimalAngleArr, s=200)
-ax.plot(zPosArr, optimalAngleArr, linewidth=3)
+fig, (axTop, axBot) = plt.subplots(2, 1, figsize=(12, 14), tight_layout=True)
 
-ax.set_title('Optimal Angles for detectors')
-ax.set_xlabel('Z [m]')
-ax.set_ylabel('Angle [deg]')
+for i in range(len(zPosArr)):
+    axTop.plot(scanAngleList[i], scanImpactList[i], color=zColors[i], linewidth=3,
+             label=f'{zPosArr[i]:.2f}')
+
+axTop.set_title('Impact Parameter vs. Detector Angle')
+axTop.set_xlabel('Detector angle [deg]')
+axTop.set_ylabel('Impact Parameter [m]')
+axTop.legend(title='Z Pos. [m]', loc=1)
+
+axBot.plot(zPosArr, optimalAngleArr, color='black', linestyle='--', linewidth=2, zorder=1)
+axBot.scatter(zPosArr, optimalAngleArr, s=200, c=zColors, edgecolors='black', zorder=2)
+
+axBot.set_title('Optimal Angles for detectors')
+axBot.set_xlabel('Z [m]')
+axBot.set_ylabel('Angle [deg]')
 
 plt.show()
