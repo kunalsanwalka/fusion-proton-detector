@@ -14,9 +14,10 @@ import numpy as np
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from detector_instrument_function import b_field_interpolation, volume_weights
 
-# %% Plot normalized detector response function
-# Used to generate and plot the normalized detector response function for a
-# given magnetic equilibrium and detector geometry.
+# %% Plot the detector instrument function
+# Used to generate and plot the detection probability (probability that a
+# fusion proton born at a point reaches the detector) for a given magnetic
+# equilibrium and detector geometry.
 #
 # This is useful for visualizing the response function and making sure it
 # looks reasonable.
@@ -31,6 +32,5 @@ tubeAng = 10 * np.pi/180 # radians
 filenameEqdsk = '/home/sanwalka/synthetic_proton_detector/eqdsk/wham_hts_eqdsk_for_kunal'
 b_field_interpolation(filenameEqdsk)
 
-_, _, _, _, _ = volume_weights(detPos, detPhi, detSize, bendRad, tubeAng,
-                               cellSize=1e-2, errorLim=None, maxParticles=500,
-                               makeplot=True, savename='volume_weights_0.5m_10deg')
+_, _ = volume_weights(detPos, detPhi, detSize, bendRad, tubeAng,
+                      makeplot=True, savename='volume_weights_0.5m_10deg')

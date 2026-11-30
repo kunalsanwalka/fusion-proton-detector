@@ -163,9 +163,8 @@ def plot_volume_weights(filenameEqdsk):
 
     tubeAng = 10 * np.pi/180
 
-    _, _, _, _, _ = volume_weights(detPos, detPhi, detSize, bendRad, tubeAng,
-                                   cellSize=1e-2, errorLim=None, maxParticles=5000,
-                                   makeplot=True)
+    _, _ = volume_weights(detPos, detPhi, detSize, bendRad, tubeAng,
+                          makeplot=True)
 
 def plot_detector_response(filenameEqdsk, filenameReactivity):
 

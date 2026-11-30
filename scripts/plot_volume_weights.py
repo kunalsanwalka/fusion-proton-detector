@@ -20,21 +20,13 @@ openingPosY = dataObj['openingPosY']
 
 xPosWeights = dataObj['xPosWeights']
 yPosWeights = dataObj['yPosWeights']
-weights = dataObj['weights']
-distances = dataObj['distance']
+weights = dataObj['weights'] # Detection probability
 
 # Load the particle tracks
 with open('/home/sanwalka/synthetic_proton_detector/particle_tracks/track_data_0.5m_10deg.pkl', 'rb') as f:
     xzTracks = pickle.load(f)
 
-# Set all 0 distances to a large value
-distances = np.where(distances == 0, 1e6, distances)
-
-solidAngleNorm = 1/(4*np.pi*distances**2)
-solidAngleNorm = np.nan_to_num(solidAngleNorm, nan=0.0, posinf=0.0, neginf=0.0)
-weights *= solidAngleNorm
-
-weights /= np.max(weights)
+weights = weights / np.max(weights)
 
 # Make an interpolation function for the weights
 points = np.vstack((xPosWeights.flatten(), yPosWeights.flatten())).T

@@ -22,12 +22,12 @@ import subprocess
 import csv
 import time
 import pickle
+import itertools
 import numpy as np
 import scipy as sc
 import scipy.constants as const
 import matplotlib.pyplot as plt
 from scipy.spatial.transform import Rotation as R
-from random_geometry_points.plane import Plane
 from multiprocessing import Pool, cpu_count
 from functools import partial
 
@@ -421,10 +421,15 @@ def generate_tracks_detector(detPos, detSize, detTheta, detPhi,
     """
     This function generates the fusion proton particle tracks for a given eqdsk
     output and a given detector position.
-    
-    It does this by taking 10 random points on the detector surface and
-    generating 10 random initial velocity vectors for each point. These
-    velocity vectors are all within the acceptance angle specified by the user.
+
+    Particles are launched backwards in time from numLaunchPos random points
+    on the detector face, with numLaunchesPerPos random directions per point.
+    - Launch points are uniformly distributed over the (circular) detector face.
+    - Launch directions are within acceptAng of the detector normal and are
+      distributed as cos(angle to the normal) per unit solid angle, which is
+      the distribution of an isotropic flux crossing the detector face.
+    Every launched particle therefore carries the same etendue-
+        detSize * pi * sin(acceptAng)^2 / (numLaunchPos * numLaunchesPerPos)
 
     Parameters
     ----------
@@ -440,7 +445,8 @@ def generate_tracks_detector(detPos, detSize, detTheta, detPhi,
     filenameEqdsk : string
         Name of the eqdsk output file. Only used when plotting.
     acceptAng : float
-        Acceptance angle for the detector.
+        Half-angle of the cone (around the detector normal) that particles
+        are launched into. [radians]
         The default is 45 degrees.
     species : string, optional
         Fusion product species. 
@@ -475,28 +481,30 @@ def generate_tracks_detector(detPos, detSize, detTheta, detPhi,
     detNorm = np.array([np.sin(detTheta)*np.cos(detPhi),
                         np.sin(detTheta)*np.sin(detPhi),
                         np.cos(detTheta)])
-    
-    # Smallest distance of the origin to the plane
-    smallDist = np.dot(detNorm,detPos)
-    
-    # Plane object to get random points on the plane
-    plane = Plane(tuple(detNorm),
-                  smallDist,
-                  tuple(detPos),
-                  np.sqrt(detSize/np.pi))
-    
-    # Get random points on the detector
-    planePoints = np.asarray(plane.create_random_points(numLaunchPos))
 
-    # Random theta pertubations for the particle launched
-    thetaPerArr = np.random.uniform(-1, 1, numLaunchPos*numLaunchesPerPos) * acceptAng # radians
-    # Random phi perturbations
-    phiPerArr = np.random.uniform(-1, 1, numLaunchPos*numLaunchesPerPos) * np.sqrt(acceptAng**2-thetaPerArr**2) # radians
+    # Two unit vectors spanning the detector face
+    faceVec1 = np.array([-np.sin(detPhi), np.cos(detPhi), 0])
+    faceVec2 = np.cross(detNorm, faceVec1)
 
-    # Launch theta
-    thetaLaunchArr = detTheta + thetaPerArr
-    # Launch phi
-    phiLaunchArr = detPhi + phiPerArr
+    # Launch points uniformly distributed over the detector face
+    detRad = np.sqrt(detSize/np.pi)
+    launchRad = detRad * np.sqrt(np.random.uniform(0, 1, numLaunchPos))
+    launchAng = np.random.uniform(0, 2*np.pi, numLaunchPos)
+    planePoints = (detPos[np.newaxis, :]
+                   + (launchRad*np.cos(launchAng))[:, np.newaxis] * faceVec1
+                   + (launchRad*np.sin(launchAng))[:, np.newaxis] * faceVec2)
+
+    # Launch directions, cosine-weighted within acceptAng of the detector normal
+    numLaunches = numLaunchPos*numLaunchesPerPos
+    offNormalAng = np.arcsin(np.sqrt(np.random.uniform(0, 1, numLaunches)) * np.sin(acceptAng))
+    aroundNormalAng = np.random.uniform(0, 2*np.pi, numLaunches)
+    launchDirs = (np.cos(offNormalAng)[:, np.newaxis] * detNorm
+                  + (np.sin(offNormalAng)*np.cos(aroundNormalAng))[:, np.newaxis] * faceVec1
+                  + (np.sin(offNormalAng)*np.sin(aroundNormalAng))[:, np.newaxis] * faceVec2)
+
+    # Launch theta (angle with the z-axis) and phi (angle with the x-axis)
+    thetaLaunchArr = np.arccos(np.clip(launchDirs[:, 2], -1, 1))
+    phiLaunchArr = np.arctan2(launchDirs[:, 1], launchDirs[:, 0])
 
     # Launch position for every particle: numLaunchesPerPos particles per detector point
     xIniArr = np.repeat(planePoints, numLaunchesPerPos, axis=0)
@@ -598,6 +606,40 @@ def generate_tracks_detector(detPos, detSize, detTheta, detPhi,
 
     return particleTracks
 
+def collimator_opening(detPos, detPhi, bendRad, tubeAng):
+    """
+    Position and normal vector of the opening of the bent collimating tube.
+
+    Parameters
+    ----------
+    detPos : np.array
+        Position of the center of the detector. [m]
+    detPhi : float
+        Angle the detector makes with the x-axis in the XY plane. [radians]
+    bendRad : float
+        Bend radius of the collimating tube. [m]
+    tubeAng : float
+        Angle subtended by the collimating tube. [radians]
+
+    Returns
+    -------
+    openPos : np.array
+        Position of the center of the opening. [m]
+    openNorm : np.array
+        Normal vector of the opening.
+    """
+
+    # Length of chord from tube opening to detector (law of cosines)
+    chordLen = bendRad * np.sqrt(2*(1-np.cos(tubeAng)))
+
+    # Net angle of the opening wrt the x-axis
+    netAng = detPhi + tubeAng
+
+    openNorm = np.array([np.cos(netAng), np.sin(netAng), 0])
+    openPos = detPos + chordLen*openNorm
+
+    return openPos, openNorm
+
 def generate_tracks_aperture(detPos, detPhi, detSize, bendRad, tubeAng,
                              species='H', numLaunchPos=20, numLaunchesPerPos=20,
                              makeplot=False, saveplot=False, savename=None):
@@ -659,34 +701,13 @@ def generate_tracks_aperture(detPos, detPhi, detSize, bendRad, tubeAng,
     # Theta (angle wrt z axis)  ***DO NOT CHANGE***
     detTheta = (np.pi/180) * 90 # radians
 
-    # Length of chord from tube opening to detector (law of cosines)
-    chordLen = bendRad * np.sqrt(2*(1-np.cos(tubeAng)))
-
-    # Place the detector 1 chord length from the origin
-    localPos = np.array([chordLen,0,0])
-
-    # Net angle by which we need to rotate the opening positon
-    netAng = detPhi + tubeAng
-
-    # Rotation matrix (-ve angle since we are rotating the point and not the axes)
-    rotMatrix = np.array([[np.cos(-netAng),np.sin(-netAng)],
-                          [-np.sin(-netAng),np.cos(-netAng)]])
-
-    # Rotate the opening position
-    localPos[:2] = np.matmul(rotMatrix,localPos[:2])
-
-    # Go from local to global coordinates
-    adjustedPos = localPos + detPos
-
     # Normal vector of the detector
     detNorm = np.array([np.sin(detTheta)*np.cos(detPhi),
                         np.sin(detTheta)*np.sin(detPhi),
                         np.cos(detTheta)])
 
-    # Normal vector of the opening
-    openNorm = np.array([np.sin(detTheta)*np.cos(netAng),
-                         np.sin(detTheta)*np.sin(netAng),
-                         np.cos(detTheta)])
+    # Position and normal vector of the opening
+    adjustedPos, openNorm = collimator_opening(detPos, detPhi, bendRad, tubeAng)
 
     # =============================================================================
     # Generate the particle tracks
@@ -1137,103 +1158,94 @@ def generate_tracks_aperture(detPos, detPhi, detSize, bendRad, tubeAng,
 
     return openingTracks
 
-def _track_grid_hits(track, x0, y0, z0, cellSize, zSpacing, Nx, Ny, Nz):
+def _deposit_path_lengths(tracks, volumeWeights, gridMin, gridSpacing, gridShape):
     """
-    Finds which voxels of the regular (x0,y0,z0)-anchored grid used by
-    volume_weights a single particle track passes through, and the
-    cumulative distance travelled along the track to the first arrival at
-    each voxel.
+    Deposits the path length of every step of every track onto the nodes of a
+    regular 3D grid with trilinear (cloud-in-cell) weights.
 
-    Since the grid is regular, the voxel a given track position falls into
-    can be computed directly by index arithmetic instead of comparing that
-    position against every grid point -- this replaces what used to be an
-    O(num_grid_points) brute-force distance check per track (the main cost
-    of volume_weights) with an O(1)-per-position lookup.
-
-    The "hit" tolerance replicates the original brute-force check exactly:
-    a track position counts as hitting a voxel if it's within half a cell
-    in x, y AND z. Since the z-grid spacing (zSpacing) is fixed at 2cm
-    regardless of cellSize, that tolerance is 0.5*cellSize in z too -- not
-    0.5*zSpacing -- so z-matching is stricter (or looser) than x/y whenever
-    cellSize != zSpacing, exactly as before.
+    sum(volumeWeights * eps) is then the line integral, along every track, of
+    eps trilinearly interpolated between the grid nodes. Since the weights
+    vary smoothly with the track position, there are no jumps when a track
+    moves by less than a grid cell.
 
     Parameters
     ----------
-    track : np.array
-        Single particle track (shape (6, num_positions), as returned by
-        generate_tracks_aperture).
-    x0, y0, z0 : float
-        Coordinates of the grid's first point (xArr[0], yArr[0], zArr[0]).
-    cellSize : float
-        Grid spacing in x and y, and the hit tolerance in all 3 dimensions.
-    zSpacing : float
-        Grid spacing in z.
-    Nx, Ny, Nz : int
-        Number of grid points in x, y, z.
-
-    Returns
-    -------
-    hitIdx : np.array of int
-        Linear indices (into volumeWeights/volumeDistances/threeDPoints) of
-        the voxels this track hit, each appearing once.
-    hitDist : np.array of float
-        Cumulative track distance at the first arrival at each of those
-        voxels.
+    tracks : np.array
+        Particle tracks. Shape- (numTracks, 6, numTimesteps)
+    volumeWeights : np.array
+        Flattened (C-order over (x, y, z)) grid that the path lengths are added to. [m]
+        Modified in place.
+    gridMin : np.array
+        Coordinates of the first grid node. [m]
+    gridSpacing : np.array
+        Grid spacing in x, y and z. [m]
+    gridShape : tuple
+        Number of grid nodes in x, y and z.
     """
 
-    positions = track[:3].T  # (numPositions, 3)
-    numPositions = positions.shape[0]
+    positions = np.transpose(tracks[:, :3, :], (0, 2, 1)) # (numTracks, numTimesteps, 3)
+    steps = np.diff(positions, axis=1)
+    stepStart = positions[:, :-1].reshape(-1, 3)
+    steps = steps.reshape(-1, 3)
+    stepLen = np.linalg.norm(steps, axis=1)
 
-    if numPositions > 1:
-        deltas = np.diff(positions, axis=0)
-        segmentLengths = np.linalg.norm(deltas, axis=1)
-        cumulativeDist = np.concatenate([[0.0], np.cumsum(segmentLengths)])
-    else:
-        cumulativeDist = np.array([0.0])
+    # Split each step into sub-steps shorter than a grid cell
+    numSub = max(1, int(np.ceil(np.max(stepLen, initial=0) / np.min(gridSpacing))))
 
-    ixf = (positions[:, 0] - x0) / cellSize
-    iyf = (positions[:, 1] - y0) / cellSize
-    izf = (positions[:, 2] - z0) / zSpacing
+    shapeArr = np.array(gridShape)
 
-    ix = np.round(ixf).astype(int)
-    iy = np.round(iyf).astype(int)
-    iz = np.round(izf).astype(int)
+    for sub in range(numSub):
 
-    # x/y always satisfy the tolerance once rounded, since grid spacing
-    # there equals cellSize; z needs an explicit check (see docstring).
-    zTolInCells = 0.5 * cellSize / zSpacing
+        points = stepStart + ((sub + 0.5)/numSub) * steps
+        gridCoord = (points - gridMin) / gridSpacing
+        lowIdx = np.floor(gridCoord).astype(int)
+        frac = gridCoord - lowIdx
 
-    valid = ((ix >= 0) & (ix < Nx) &
-            (iy >= 0) & (iy < Ny) &
-            (iz >= 0) & (iz < Nz) &
-            (np.abs(izf - iz) <= zTolInCells))
+        # Skip frozen steps (particle left the machine) and points outside the grid
+        valid = (stepLen > 0) & np.all((lowIdx >= 0) & (lowIdx < shapeArr - 1), axis=1)
+        lowIdx = lowIdx[valid]
+        frac = frac[valid]
+        subLen = stepLen[valid] / numSub
 
-    if not np.any(valid):
-        return np.array([], dtype=int), np.array([])
+        # Add to the 8 surrounding grid nodes
+        for corner in itertools.product((0, 1), repeat=3):
+            corner = np.array(corner)
+            weights = np.prod(np.where(corner == 1, frac, 1 - frac), axis=1)
+            linIdx = np.ravel_multi_index((lowIdx + corner).T, gridShape)
+            volumeWeights += np.bincount(linIdx, weights=subLen*weights, minlength=volumeWeights.size)
 
-    # Linear index matching the (Ny,Nx,Nz) C-order flattening produced by
-    # np.vstack(np.meshgrid(xArr, yArr, zArr)).reshape(3,-1).T in volume_weights
-    linIdx = iy[valid] * (Nx * Nz) + ix[valid] * Nz + iz[valid]
-    timeIdx = np.nonzero(valid)[0]
-
-    # Keep only the first (earliest-time) arrival at each voxel
-    uniqIdx, firstPos = np.unique(linIdx, return_index=True)
-    firstTimeIdx = timeIdx[firstPos]
-
-    return uniqIdx, cumulativeDist[firstTimeIdx]
+    return
 
 def volume_weights(detPos, detPhi, detSize, bendRad, tubeAng,
-                   cellSize=1e-2, errorLim=1e-2, minParticles=50, maxParticles=200,
-                   maxIterations=1000, makeplot=False, savename=None):
+                   numLaunches=40000, launchesPerBatch=2000, acceptAng=(np.pi/180)*40,
+                   cellSize=1e-2, zSpacing=2e-2, gridRad=0.2, gridLen=1.0,
+                   makeplot=False, savename=None):
     """
-    This function calculates the instrument function for a given detector 
-    geometry. It also calculates the distance between the detector aperture and 
-    each voxel.
-    
-    It will run until the either the error in weights goes below OR
-    the maximum number of launches particles is reached, whichever comes first.
-    This is done as this function can often take >2min to run and so prevents
-    the code for running too long.
+    This function calculates the instrument function of a detector, i.e. how
+    much each point in the plasma contributes to the detector count rate.
+
+    Fusion protons are born isotropically, so the count rate of the detector is
+        C = 1/(4 pi) * int_A dA int dOmega cos(alpha) int_track eps ds
+    i.e. the line integral of the fusion proton emissivity eps [1/(m^3 s)]
+    along every trajectory that reaches the detector through the collimator,
+    weighted by the etendue (alpha is the angle to the detector normal).
+
+    This is calculated with backward Monte Carlo. numLaunches particles are
+    launched backwards in time from the detector face (see
+    generate_tracks_detector), each carrying the same etendue
+        detSize * pi * sin(acceptAng)^2 / numLaunches
+    Particles that do not pass through the collimator opening contribute
+    nothing. The path length of every particle that does is deposited onto a
+    3D grid (see _deposit_path_lengths), so that
+        C = sum(volumeWeights * eps)
+    with eps evaluated at the grid points.
+
+    volumeWeights / (grid cell volume) is the probability that a proton born
+    at that point reaches the detector.
+
+    acceptAng must be large enough that every direction which passes through
+    the collimator is launched (~30 degrees for a 10 degree, 0.3 m bend
+    radius tube).
 
     Parameters
     ----------
@@ -1248,348 +1260,156 @@ def volume_weights(detPos, detPhi, detSize, bendRad, tubeAng,
         Bend radius of the collimating tube. [m]
     tubeAng : float
         Angle subtended by the collimating tube. [radians]
+    numLaunches : int, optional
+        Number of particles launched from the detector. The default is 40000.
+    launchesPerBatch : int, optional
+        Number of particles tracked at once. The default is 2000.
+    acceptAng : float, optional
+        Half-angle of the launch cone around the detector normal. [radians]
+        The default is 40 degrees.
     cellSize : float, optional
-        Size (in meters) of the mesh cell. The default is 1e-2.
-    errorLim : float, optional
-        Error limit before the simulation is considered to have converged.
-        The default is 1e-2.
-        If set to None, then the simulation will only stop when maxParticles is reached.
-    minParticles : float, optional
-        Minimum number of particles to be launched by the simulation before it
-        exits.
-        The default is 50.
-    maxParticles : float, optional
-        Maximum number of particles to be launched by the simulation before it
-        exits.
-        The default is 200.
-    maxIterations : int, optional
-        Maximum number of loop iterations before the simulation exits,
-        regardless of the error or the number of particles. Each iteration
-        nominally gets ~20 particles through the aperture and takes ~0.01s, so
-        this only stops detectors that see little or nothing of the plasma
-        (e.g. one pointed away from it), which would otherwise loop forever.
-        The default is 1000.
+        Grid spacing in x and y. [m] The default is 1e-2.
+    zSpacing : float, optional
+        Grid spacing in z. [m] The default is 2e-2.
+    gridRad : float, optional
+        The grid spans -gridRad to gridRad in x and y. [m] The default is 0.2.
+        Must cover the plasma.
+    gridLen : float, optional
+        The grid spans -gridLen to gridLen in z. [m] The default is 1.0.
     makeplot : boolean, optional
-        Make a plot of the data. Default is False.
+        Plot the detection probability in the XY plane closest to the detector. Default is False.
     savename : string, optional
         Save the data that is being plotted. Default is None.
 
     Returns
     -------
     threeDPoints : np.array
-        Coordinates of the mesh points.
-        '1D' array where each element is the 3 coordinates of that mesh point.
+        Coordinates of the grid points. [m]
+        Shape- (number of grid points, 3)
     volumeWeights : np.array
-        Corresponding detector weight sensitivity.
+        Weight of each grid point [m^3], such that the count rate is
+        sum(volumeWeights * eps) for an emissivity eps [1/(m^3 s)].
         All zeros if no particle made it through the aperture.
-    volumeDistances : np.array
-        Distances from the aperture/collimation opening to the voxel.
-        If no particle hits the detector, this is set to 0.
-    errorArr : list
-        Error rate evolution.
-    totParticles : list
-        Number of particles tracked evolution.
     """
-    
-    xArr = np.arange(-0.1, 0.1+cellSize, cellSize)
-    yArr = xArr
-    zSpacing = 2e-2
-    zArr = np.arange(-1, 1+zSpacing, zSpacing)
 
-    # Create an array of the 3D points
-    # 1st index- point number
-    # 2nd index- [x,y,z]
-    threeDPoints = np.vstack(np.meshgrid(xArr, yArr ,zArr)).reshape(3,-1).T
+    # Theta (angle wrt z axis)  ***DO NOT CHANGE***
+    detTheta = (np.pi/180) * 90 # radians
 
-    # Grid shape/origin, used by _track_grid_hits to index straight into
-    # threeDPoints instead of comparing every track position against every
-    # grid point.
-    Nx, Ny, Nz = len(xArr), len(yArr), len(zArr)
-    x0, y0, z0 = xArr[0], yArr[0], zArr[0]
+    # Position and normal vector of the collimator opening
+    openPos, openNorm = collimator_opening(detPos, detPhi, bendRad, tubeAng)
 
-    # Array to store the weights of each 3D point
-    volumeWeights = np.zeros(shape=(len(threeDPoints)))
+    # Grid
+    numXY = int(round(2*gridRad/cellSize)) + 1
+    numZ = int(round(2*gridLen/zSpacing)) + 1
+    xArr = np.linspace(-gridRad, gridRad, numXY)
+    yArr = np.linspace(-gridRad, gridRad, numXY)
+    zArr = np.linspace(-gridLen, gridLen, numZ)
+    gridShape = (numXY, numXY, numZ)
+    gridMin = np.array([xArr[0], yArr[0], zArr[0]])
+    gridSpacing = np.array([xArr[1]-xArr[0], yArr[1]-yArr[0], zArr[1]-zArr[0]])
 
-    # Array to store the distance of each voxel from the detector
-    volumeDistances = np.zeros(shape=(len(threeDPoints)))
+    xGrid, yGrid, zGrid = np.meshgrid(xArr, yArr, zArr, indexing='ij')
+    threeDPoints = np.stack((xGrid.ravel(), yGrid.ravel(), zGrid.ravel()), axis=1)
 
-    # Current error
-    currError = 1
-    # Track the error
-    errorArr = [1]
-    # Track the number of particles
-    totParticles = [0]
+    # Total path length deposited on each grid point
+    volumeWeights = np.zeros(len(threeDPoints))
 
-    # Launch particles until the error rate is below errorLim or the maximum
-    # number of particles is reached
-    i = 0 # Track number of iterations through the loop
+    # Launch the particles in batches
+    numLaunched = 0
+    numPassed = 0
+    while numLaunched < numLaunches:
 
-    print(detPos, detPhi, detSize, bendRad, tubeAng)
+        batchSize = min(launchesPerBatch, numLaunches - numLaunched)
 
-    while True:
+        tracks = generate_tracks_detector(detPos, detSize, detTheta, detPhi,
+                                          acceptAng=acceptAng, species='H',
+                                          numLaunchPos=batchSize, numLaunchesPerPos=1)
+        numLaunched += batchSize
 
-        # If errorLim is None, then we only stop when maxParticles is reached
-        if errorLim != None:
-            keepGoing = (currError >= errorLim and totParticles[-1] <= maxParticles) or totParticles[-1] <= minParticles
-        else:
-            keepGoing = totParticles[-1] <= maxParticles
+        # Keep the particles that pass through the collimator opening
+        passed = np.array([hit_detector(track, openPos, openNorm, detSize)[0] for track in tracks])
+        numPassed += np.sum(passed)
 
-        if not keepGoing:
-            break
+        if np.any(passed):
+            _deposit_path_lengths(tracks[passed], volumeWeights, gridMin, gridSpacing, gridShape)
 
-        # Stop detectors that see little or nothing of the plasma, since
-        # totParticles only grows when particles make it through the aperture
-        if i >= maxIterations:
-            print(f'WARNING: Stopped after maxIterations = {maxIterations} with only '
-                  f'{totParticles[-1]} particles through the aperture. '
-                  f'Check that the detector is pointed at the plasma.')
-            break
+    # Etendue carried by each launched particle, including the 1/(4 pi) of isotropic emission
+    volumeWeights *= detSize * np.pi * np.sin(acceptAng)**2 / (4*np.pi*numLaunched)
 
-        startTime = time.time()
+    print(f'{numPassed} of {numLaunched} particles passed through the collimator')
 
-        # Old volume weights to track error
-        oldVolumeWeights = np.copy(volumeWeights)
-
-        # Generate particle tracks given the detector geometry
-        openingTracks = generate_tracks_aperture(detPos=detPos,
-                                                 detPhi=detPhi,
-                                                 detSize=detSize,
-                                                 bendRad=bendRad,
-                                                 tubeAng=tubeAng,
-                                                 numLaunchPos=5,
-                                                 numLaunchesPerPos=5)
-
-        tracksGenerationTime = time.time()
-        # print(f'Time taken to generate tracks= {tracksGenerationTime - startTime}s')
-
-        # Go over each particle track and see which volume elements it went through
-        for track in openingTracks:
-
-            hitIdx, hitDist = _track_grid_hits(track, x0, y0, z0, cellSize, zSpacing, Nx, Ny, Nz)
-
-            volumeWeights[hitIdx] += 1
-            volumeDistances[hitIdx] = hitDist
-
-        # Update the error
-        if len(openingTracks) > 0:
-
-            currError = np.sum(volumeWeights - oldVolumeWeights)/np.sum(volumeWeights)
-
-            errorArr.append(currError)
-            totParticles.append(totParticles[-1] + len(openingTracks))
-
-            # print('Error = {}'.format(currError))
-            # print('Particle Number = {}'.format(totParticles[-1]))
-
-        volumeTrackingTime = time.time()
-        # print(f'Time taken to check volumes = {volumeTrackingTime - tracksGenerationTime}s')
-
-        i+=1
-
-    print(f'Number of loop iterations = {i}')
-    print(f'Final error = {currError}')
-    print(f'Total number of particles launched = {totParticles[-1]}')
-        
-    # Normalize the volume weights
-    # If no particle made it through the aperture, the weights are left as zeros
-    if np.max(volumeWeights) > 0:
-        volumeWeights /= np.max(volumeWeights)
-    
     if makeplot == True:
-        
-        # =============================================================================
-        # Calculate the position/orientation of the tube opening
-        # =============================================================================
 
-        # Theta (angle wrt z axis)  ***DO NOT CHANGE***
-        detTheta = (np.pi/180) * 90 # radians
+        # Probability that a proton born at each grid point reaches the detector
+        cellVol = np.prod(gridSpacing)
+        detectProb = volumeWeights / cellVol
 
-        # Length of chord from tube opening to detector (law of cosines)
-        chordLen = bendRad * np.sqrt(2*(1-np.cos(tubeAng)))
+        # Grid points in the XY plane closest to the detector
+        zIdx = np.argmin(np.abs(zArr - detPos[2]))
+        idx = zGrid.ravel() == zArr[zIdx]
 
-        # Place the detector 1 chord length from the origin
-        localPos = np.array([chordLen,0,0])
-
-        # Net angle by which we need to rotate the opening positon
-        netAng = detPhi + tubeAng
-
-        # Rotation matrix (-ve angle since we are rotating the point and not the axes)
-        rotMatrix = np.array([[np.cos(-netAng),np.sin(-netAng)],
-                                [-np.sin(-netAng),np.cos(-netAng)]])
-
-        # Rotate the opening position
-        localPos[:2] = np.matmul(rotMatrix,localPos[:2])
-
-        # Go from local to global coordinates
-        adjustedPos = localPos + detPos
-
-        # Normal vector of the detector
-        detNorm = np.array([np.sin(detTheta)*np.cos(detPhi),
-                            np.sin(detTheta)*np.sin(detPhi),
-                            np.cos(detTheta)])
-
-        # Normal vector of the opening
-        openNorm = np.array([np.sin(detTheta)*np.cos(netAng),
-                                np.sin(detTheta)*np.sin(netAng),
-                                np.cos(detTheta)])
-
-        detectorVec = detNorm
-        detectorLoc = detPos
-
-        # Indices of threeDPoints that are closest to the detector
-        zPoints = threeDPoints[:, 2]
-        idx = np.abs(zPoints-detPos[2]) < cellSize
-        
-        # x and y positions
         xPosPlotting = threeDPoints[idx, 0]
         yPosPlotting = threeDPoints[idx, 1]
-        
-        #### Plot the volume weights
-        
+        plottingWeights = detectProb[idx]
+
+        # Detector normal
+        detNorm = np.array([np.cos(detPhi), np.sin(detPhi), 0])
+
+        # Circle with the size of the detector, rotated to lie in a plane with the given normal
+        def rotated_circle(center, normal):
+            circle = np.array([np.cos(np.linspace(0, 2*np.pi, 100)),
+                               np.sin(np.linspace(0, 2*np.pi, 100)),
+                               np.zeros(100)]).T * np.sqrt(detSize/np.pi)
+            rotObj = R.from_euler('ZYX', [np.arctan2(normal[1], normal[0]), np.arccos(normal[2]), 0])
+            return rotObj.apply(circle) + center
+
+        detCircle = rotated_circle(detPos, detNorm)
+        openCircle = rotated_circle(openPos, openNorm)
+
         fig = plt.figure(figsize=(12, 10), tight_layout='True')
         ax = fig.add_subplot(111)
         ax.set_aspect('equal', adjustable='box')
-        
-        # Get the weights at the closest z-position of the detector
-        plottingWeights = volumeWeights[idx]
-        
-        # Plot the weights
-        pltObj1 = ax.tricontourf(xPosPlotting, yPosPlotting, plottingWeights,
-                                 levels = np.linspace(0, 1, 100),
-                                 cmap='inferno')
-        
-        # Detector boundary
-        # 100 points on a unit circle in the xy-plane
-        detPosArr = np.array([np.cos(np.linspace(0,2*np.pi,100)),
-                              np.sin(np.linspace(0,2*np.pi,100)),
-                              np.zeros(100)])
-        # Scale unit circle to detector size
-        detPosArr *= np.sqrt(detSize/np.pi)
-        # Angles by which to rotate this circle based on the detector normal
-        theta = np.arccos(detectorVec[2])
-        phi = np.arctan2(detectorVec[1],detectorVec[0])
-        # Initialize the rotation
-        rotObj = R.from_euler('ZYX',[phi,theta,0])
-        # Apply the rotation to each point
-        rotArr = []
-        for i in range(len(detPosArr[0])):
-            rotArr.append(rotObj.apply(detPosArr[:,i]))
-        rotArr = np.array(rotArr)
-        # Move to the detector location
-        rotArr += detectorLoc
-        # Plot the detector boundary
-        ax.plot(rotArr[:,0],rotArr[:,1],
-                label='Detector',
-                linewidth=6,
-                zorder=10)
-        
-        # Opening boundary
-        # Angles by which to rotate this circle based on the detector normal
-        theta = np.arccos(openNorm[2])
-        phi = np.arctan2(openNorm[1],openNorm[0])
-        # Initialize the rotation
-        rotObj = R.from_euler('ZYX',[phi,theta,0])
-        # Apply the rotation to each point
-        rotArr2 = []
-        for i in range(len(detPosArr[0])):
-            rotArr2.append(rotObj.apply(detPosArr[:,i]))
-        rotArr2 = np.array(rotArr2)
-        # Move to the detector location
-        rotArr2 += adjustedPos
-        # Plot the opening boundary
-        ax.plot(rotArr2[:,0], rotArr2[:,1],
-                label='Opening',
-                linewidth=6,
-                zorder=10)
-        
+
+        pltObj = ax.tricontourf(xPosPlotting, yPosPlotting, plottingWeights,
+                                levels=100, cmap='inferno')
+
+        ax.plot(detCircle[:, 0], detCircle[:, 1], label='Detector', linewidth=6, zorder=10)
+        ax.plot(openCircle[:, 0], openCircle[:, 1], label='Opening', linewidth=6, zorder=10)
+
         ax.legend()
         ax.set_xlabel('X [m]')
         ax.set_ylabel('Y [m]')
-        ax.set_title(f'Normalized Response Function (z={np.round(detPos[2], 2)}m)')
-        
-        fig.colorbar(pltObj1, ticks=np.linspace(0, 1, 6))
-        
+        ax.set_title(f'Detection probability (z={np.round(zArr[zIdx], 2)}m)')
+
+        fig.colorbar(pltObj, label='Probability')
+
         plt.show()
 
         if savename != None:
 
             # Save the data being plotted
             np.savez('/home/sanwalka/synthetic_proton_detector/reactivity/'+savename+'.npz',
-                     detPosX = rotArr[:, 0],
-                     detPosY = rotArr[:, 1],
+                     detPosX = detCircle[:, 0],
+                     detPosY = detCircle[:, 1],
 
-                     openingPosX = rotArr2[:, 0],
-                     openingPosY = rotArr2[:, 1],
+                     openingPosX = openCircle[:, 0],
+                     openingPosY = openCircle[:, 1],
 
                      xPosWeights = xPosPlotting,
                      yPosWeights = yPosPlotting,
-                     weights = volumeWeights[idx],
-                     distance = volumeDistances[idx],
-                     
-                     detZLoc = detPos[2])
-        
-        #### Plot the distances to the detector
-        
-        fig = plt.figure(figsize=(12, 10), tight_layout='True')
-        ax = fig.add_subplot(111)
-        ax.set_aspect('equal', adjustable='box')
-        
-        # Get the weights at the closest z-position of the detector
-        plottingDist = volumeDistances[idx]
-        
-        # Plot the weights
-        pltObj2 = ax.tricontourf(xPosPlotting, yPosPlotting, plottingDist,
-                                 levels = np.linspace(0, np.max(plottingDist), 100),
-                                 cmap='inferno')
-        
-        # Plot the detector
-        ax.scatter([detPos[0]], [detPos[1]], s=200,
-                   label='Detector')
-        
-        # Length of chord from tube opening to detector (law of cosines)
-        chordLen = bendRad * np.sqrt(2*(1-np.cos(tubeAng)))
-        # Plot the aperture
-        ax.scatter([detPos[0] + np.cos(detPhi+tubeAng)*chordLen], [detPos[1] + np.sin(detPhi+tubeAng)*chordLen], s=200,
-                   label='Collimator')
-        
-        ax.legend()
-        ax.set_xlabel('X [m]')
-        ax.set_ylabel('Y [m]')
-        ax.set_title(f'Distance to detector (z={np.round(detPos[2], 2)}m)')
-        
-        fig.colorbar(pltObj2, ticks=np.arange(0, np.max(plottingDist), 0.1), 
-                     label='[m]')
-        
-        plt.show()
-    
-        #### Plot the error evolution
-        
-        fig = plt.figure(figsize=(12, 8), tight_layout='True')
-        ax = fig.add_subplot(111)
+                     weights = plottingWeights, # Detection probability
 
-        ax.plot(totParticles, errorArr, linewidth=3)
+                     detZLoc = zArr[zIdx])
 
-        ax.set_xlabel('Number of particles')
-        ax.set_ylabel('Error')
-
-        ax.set_yscale('log')
-        ax.set_xscale('log')
-
-        plt.show()
-        
-    return threeDPoints, volumeWeights, volumeDistances, errorArr, totParticles
+    return threeDPoints, volumeWeights
 
 def three_d_fusion_reactivity(filenameReactivity, threeDPoints, makeplot=False):
     """
-    This function computes the fusion reacitivty at each voxel as specified by
+    This function computes the fusion reactivity at each point specified by
     threeDPoints. Usually, threeDPoints is obtained from the output of the
     volume_weights function.
-    
+
     fusionReactivity has units- # of particles / (m^3 * s)
-    fusionReactivityVoxel has units- # of particles / (voxel * s)
-    
-    fusionReactivityVoxel should be used when trying to predict the absolute
-    counts seen by the detectors.
 
     Parameters
     ----------
@@ -1599,13 +1419,10 @@ def three_d_fusion_reactivity(filenameReactivity, threeDPoints, makeplot=False):
         files. Else, it opens the .npz.
         
     threeDPoints : np.array
-        A set of voxels that define the centers of the 3D grid which we are
-        using to model the WHAM volume.
-        Shape - 4D
-        1st index- Voxel index number
-        2nd index- x-position
-        3rd index- y-position
-        4th index- z-position
+        Points at which to calculate the reactivity. [m]
+        Shape - (number of points, 3)
+        1st index- Point index number
+        2nd index- [x, y, z]
         
     makeplot : boolean
         Make a contour plot of the neutral reactivity profile as provided via
@@ -1616,12 +1433,7 @@ def three_d_fusion_reactivity(filenameReactivity, threeDPoints, makeplot=False):
     -------
     fusionReactivity : np.array
         Units = # of particles / (s m^3)
-        Absolute fusion reactivity at each voxel.
-        Shape - 1D where each index matches the 1st index of threeDPoints
-        
-    fusionReactivityVoxel : np.array
-        Units = # of particles / (s voxel)
-        Absolute fusion reactivity at each voxel.
+        Absolute fusion reactivity at each point.
         Shape - 1D where each index matches the 1st index of threeDPoints
     """
     
@@ -1684,13 +1496,6 @@ def three_d_fusion_reactivity(filenameReactivity, threeDPoints, makeplot=False):
     zVals = np.abs(threeDPoints[:, 2])
     fusionReactivity = interpolationFunction(rVals, zVals)
     
-    #### Fusion rate of each voxel
-    uniqueX = np.sort(np.unique(threeDPoints[:, 0]))
-    uniqueY = np.sort(np.unique(threeDPoints[:, 1]))
-    uniqueZ = np.sort(np.unique(threeDPoints[:, 2]))
-    voxelVol = (uniqueX[1] - uniqueX[0]) * (uniqueY[1] - uniqueY[0]) * (uniqueZ[1] - uniqueZ[0])
-    fusionReactivityVoxel = fusionReactivity * voxelVol
-    
     if makeplot == True:
         
         # x-z plane
@@ -1710,14 +1515,14 @@ def three_d_fusion_reactivity(filenameReactivity, threeDPoints, makeplot=False):
 
         plt.show()
     
-    return fusionReactivity, fusionReactivityVoxel
+    return fusionReactivity
 
 def absolute_detector_response(filenameReactivity, detPos, detPhi, detSize, bendRad, tubeAng):
     """
     This function calculates the estimated counts/s for a given detector
-    geometry. This is done by calculating the detector response function for a
-    given magnetic equilibrium and detector geometry and then weighting it by
-    the fusion reactivity profile.
+    geometry. This is done by calculating the detector instrument function
+    (volume_weights) for the current magnetic equilibrium and detector
+    geometry and integrating it against the fusion reactivity profile.
 
     Parameters
     ----------
@@ -1743,39 +1548,15 @@ def absolute_detector_response(filenameReactivity, detPos, detPhi, detSize, bend
         Rate of hits on the detector in counts/s.
     """
 
-    startTime = time.time()
+    # Instrument function [m^3]
+    threeDPoints, volumeWeights = volume_weights(detPos, detPhi, detSize, bendRad, tubeAng)
 
-    # Weights for each voxel
-    threeDPoints, volumeWeights, volumeDistances, _, _ = volume_weights(detPos, detPhi, detSize, bendRad, tubeAng, 
-                                                                        errorLim=None,
-                                                                        minParticles=200,
-                                                                        maxParticles=8000,
-                                                                        cellSize=2e-2,
-                                                                        makeplot=False)
-    
-    weightsTime = time.time()
-    print(f'It took {np.round(weightsTime-startTime, 2)}s to get the volume weights')
-    print('Calculating the reactivity')
+    # Fusion reactivity [1/(m^3 s)], only needed where the detector sees the plasma
+    seen = volumeWeights > 0
+    fusionReactivity = three_d_fusion_reactivity(filenameReactivity, threeDPoints[seen])
 
-    # Fusion rate per voxel
-    _, fusionReactivityVoxel = three_d_fusion_reactivity(filenameReactivity, threeDPoints)
-    
-    reactivityTime = time.time()
-    print(f'It took {np.round(reactivityTime-weightsTime, 2)}s to calculate the fusion reactivity.')
+    detectorRate = np.sum(volumeWeights[seen] * fusionReactivity)
 
-    # Weighted fusion rate
-    weightedRate = volumeWeights * fusionReactivityVoxel
-    
-    # Solid angle subtended by the detector to each voxel
-    volumeDistances[volumeDistances == 0] = np.inf
-    solidAngles = detSize / (4*np.pi*(volumeDistances**2))
-    
-    # Multiply the weighted rate by the solid angle
-    measuredRate = solidAngles * weightedRate
-
-    # Sum all the 'measured' rates to get the number of hits on the detector per second
-    detectorRate = np.sum(measuredRate)
-    
     return detectorRate
 
 def b_field_interpolation(filenameEqdsk):

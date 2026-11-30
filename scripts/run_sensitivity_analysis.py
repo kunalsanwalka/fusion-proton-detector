@@ -30,7 +30,6 @@ The base case uses the same files as run_detector_response.py.
 
 import os
 import sys
-import random
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -72,11 +71,8 @@ def seeded_detector_response(task, filenameReactivity):
     """
     Calculate the response of a single detector with a fixed random seed.
 
-    Both random number generators used by the particle launches are seeded-
-    1. np.random (launch angles in generate_tracks_detector)
-    2. random (launch positions on the detector surface from random_geometry_points)
-
-    Seeding makes each run reproducible, and lets misaligned runs reuse the same
+    All of the launch positions and directions (generate_tracks_detector) come
+    from np.random. Seeding makes each run reproducible, and lets misaligned runs reuse the same
     random numbers as the base case so that the noise cancels in the difference.
 
     Parameters
@@ -98,7 +94,6 @@ def seeded_detector_response(task, filenameReactivity):
     key, seed, detPos, detPhi, detSize, bendRad, tubeAng = task
 
     np.random.seed(seed)
-    random.seed(seed)
 
     detResponse = absolute_detector_response(filenameReactivity,
                                              detPos=detPos,
@@ -510,7 +505,7 @@ def misalignment_scan(filenameEqdsk, filenameReactivity, geometryFile, perturbat
 if __name__ == '__main__':
 
     # Choose which steps to run
-    runNoise = False        # 1. Monte Carlo noise of the base case (done)
+    runNoise = True         # 1. Monte Carlo noise of the base case
     runPairedCheck = True   # 2a. Check that paired seeds cancel the noise
     runScan = False         # 2b. Full misalignment scan
 
