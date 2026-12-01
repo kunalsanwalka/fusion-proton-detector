@@ -1725,8 +1725,9 @@ def generate_detector_response(filenameEqdsk, filenameReactivity,
                      bendRadArr=bendRadArr,
                      tubeAngArr=tubeAngArr)
     
-    # Run each detector in parallel
-    with Pool(cpu_count()) as pool:
+    # Run each detector in parallel on at most half of the cores, since this is a shared machine
+    numWorkers = max(1, min(cpu_count()//2, len(detResponseArr)))
+    with Pool(numWorkers) as pool:
         results = pool.map(worker, range(len(detResponseArr)))
 
         for i, detResponse in results:
