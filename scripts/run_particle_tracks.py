@@ -21,14 +21,17 @@ from detector_instrument_function import b_field_interpolation, generate_tracks_
 # WHAM-HTS
 filenameEqdsk = '/home/sanwalka/synthetic_proton_detector/eqdsk/wham_hts_eqdsk_for_kunal'
 # WHAM-R
-filenameEqdsk = '/mnt/n/whamdata/sanwalka/ips_runs/findGasBoxDensity/nneut_1e15_gb_1e18_NBI_800kW_ECH_0kW/simulation_results/1.000/components/eq__pleiades_3/eqdsk'
+# filenameEqdsk = '/mnt/n/whamdata/sanwalka/ips_runs/findGasBoxDensity/nneut_1e15_gb_1e18_NBI_800kW_ECH_0kW/simulation_results/1.000/components/eq__pleiades_3/eqdsk'
 
 b_field_interpolation(filenameEqdsk)
 
 detPos = np.array([-0.257,  0.307,  0.0])
 detPos = np.array([398, -12, -453]) * 1e-3
 
-detPhi = (np.pi/180) * (160)
+# Detector position for the WHAM-HTS CDR
+detPos = np.array([0, -301, 443]) * 1e-3
+
+detPhi = (np.pi/180) * (67)
 
 detRad = 0.5 # inches
 detSize = (np.pi*detRad*detRad) / 1550

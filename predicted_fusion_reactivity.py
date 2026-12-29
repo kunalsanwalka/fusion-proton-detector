@@ -24,6 +24,7 @@ os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
 import xarray as xr
 import subprocess
+import tempfile
 import time
 import h5py
 import skimage
@@ -284,13 +285,21 @@ def magnetic_equilibrium(filenameEqdsk, makeplot=False):
     # Resolved relative to this file (not the caller's cwd) so it still works
     # when called from driver scripts living outside the root directory.
     eqdskScriptPath = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'eqdsk_analysis_functions.py')
-    subprocess.run(['/share/envs/pleiades_env/bin/python',
-                    eqdskScriptPath,
-                    '-filename', filenameEqdsk,
-                    '-savename', 'filenameEqdsk'], check=True)
+    # The .npz goes in a private temporary folder so that calls running at the
+    # same time cannot overwrite each other's file.
+    with tempfile.TemporaryDirectory() as tempDir:
 
-    # Load the data from the .npz file made by this function
-    npzFilename = np.load('filenameEqdsk'+'.npz')
+        tempSavename = os.path.join(tempDir, 'eqdskFields')
+
+        subprocess.run(['/share/envs/pleiades_env/bin/python',
+                        eqdskScriptPath,
+                        '-filename', filenameEqdsk,
+                        '-savename', tempSavename], check=True)
+
+        # Read everything into memory before the temporary folder is deleted
+        with np.load(tempSavename+'.npz') as npzFile:
+            npzFilename = {key: npzFile[key] for key in
+                           ['Rmesh', 'Zmesh', 'Br', 'Bz', 'Bmag', 'magneticFlux']}
 
     Rmesh = npzFilename['Rmesh']
     Zmesh = npzFilename['Zmesh']

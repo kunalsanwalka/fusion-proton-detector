@@ -19,6 +19,7 @@ os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
 import subprocess
+import tempfile
 import csv
 import time
 import pickle
@@ -39,6 +40,9 @@ plt.switch_backend('TkAgg')
 global plotDir, reactivityDir
 plotDir = '/home/sanwalka/synthetic_proton_detector/plots/'
 reactivityDir = '/home/sanwalka/synthetic_proton_detector/reactivity/'
+
+# eqdsk (path, modification time, size) currently loaded by b_field_interpolation
+loadedEqdsk = None
 
 def charge_to_mass_ratio(species):
     """
@@ -730,43 +734,20 @@ def generate_tracks_aperture(detPos, detPhi, detSize, bendRad, tubeAng,
     # Analysis
     # =============================================================================
 
-    #Array to store the particle tracks until they leave the core
-    coreTracks=[]
-
     #Radius of the core
     coreRad=0.1 #meters
 
-    #Go over each particle track
-    for i in range(len(particleTracks)):
-        
-        # print('Track number- '+str(i+1))
-        
-        #Get the current track
-        currTrack=particleTracks[i]
+    # Tracks that go through the core, and their length upto leaving the core
+    throughTheCore, trackLens = through_the_core(particleTracks, coreRad)
+    coreTracks = particleTracks[throughTheCore]
+    trackLens = trackLens[throughTheCore]
 
-        #Check if the particle when through the core
-        throughTheCore,coreTrack=through_the_core(currTrack,coreRad)
-        
-        if throughTheCore==True:
-            coreTracks.append(coreTrack)
-                
-    #Array to store the tracks that go through the opening
-    openingTracks=[]
+    # Tracks that also go through the opening
+    throughOpening = hit_detector(coreTracks, adjustedPos, openNorm, detSize, trackLens=trackLens)
 
-    #Go over each particle track to see if it goes through the opening
-    for i in range(len(coreTracks)):
-        
-        # print('Track number- '+str(i+1))
-        
-        # Get the current track
-        currTrack = coreTracks[i]
-        
-        # Check if the particle went through the opening
-        detectorHit, hitPos, hitVel, hitTrack = hit_detector(currTrack, adjustedPos, openNorm, detSize)
-        
-        if detectorHit == True:
-            openingTracks.append(currTrack)
-            
+    # Tracks that go through the opening, upto the point of leaving the core
+    openingTracks = [coreTracks[i][:, :trackLens[i]] for i in np.flatnonzero(throughOpening)]
+
     # Save the (x,z) of the tracks that go through the opening
     if savename != None:
 
@@ -1327,7 +1308,7 @@ def volume_weights(detPos, detPhi, detSize, bendRad, tubeAng,
         numLaunched += batchSize
 
         # Keep the particles that pass through the collimator opening
-        passed = np.array([hit_detector(track, openPos, openNorm, detSize)[0] for track in tracks])
+        passed = hit_detector(tracks, openPos, openNorm, detSize)
         numPassed += np.sum(passed)
 
         if np.any(passed):
@@ -1564,6 +1545,9 @@ def b_field_interpolation(filenameEqdsk):
     This function defines the magnetic field interpolation global variables
     used by a bunch of other functions in this script.
 
+    The eqdsk is only ever read. If the same (unchanged) eqdsk is already
+    loaded, this function returns immediately.
+
     Parameters
     ----------
     filenameEqdsk : str
@@ -1571,22 +1555,37 @@ def b_field_interpolation(filenameEqdsk):
         interpolation variables.
     """
     
-    print('Initializing magnetic field interpolation variables')
-
     global psilim, Rmesh, Zmesh, eqdsk_psi, BzInterpolator, BrInterpolator, BmagInterpolator
+    global loadedEqdsk
+
+    # Nothing to do if this eqdsk is already loaded and has not changed on disk
+    eqdskStat = os.stat(filenameEqdsk)
+    eqdskID = (os.path.abspath(filenameEqdsk), eqdskStat.st_mtime_ns, eqdskStat.st_size)
+    if eqdskID == loadedEqdsk:
+        return
+
+    print('Initializing magnetic field interpolation variables')
     
     # Start the script to create an .npz file with the quantities of interest
     # in the shared pleiades_env
     # Resolved relative to this file (not the caller's cwd) so it still works
     # when called from driver scripts living outside the root directory.
     eqdskScriptPath = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'eqdsk_analysis_functions.py')
-    subprocess.run(['/share/envs/pleiades_env/bin/python',
-                    eqdskScriptPath,
-                    '-filename', filenameEqdsk,
-                    '-savename', 'filenameEqdsk'], check=True)
+    # The .npz goes in a private temporary folder so that calls running at the
+    # same time cannot overwrite each other's file.
+    with tempfile.TemporaryDirectory() as tempDir:
 
-    # Load the data from the .npz file made by this function
-    npzFilename = np.load('filenameEqdsk'+'.npz', allow_pickle=True)
+        tempSavename = os.path.join(tempDir, 'eqdskFields')
+
+        subprocess.run(['/share/envs/pleiades_env/bin/python',
+                        eqdskScriptPath,
+                        '-filename', filenameEqdsk,
+                        '-savename', tempSavename], check=True)
+
+        # Read everything into memory before the temporary folder is deleted
+        with np.load(tempSavename+'.npz') as npzFile:
+            npzFilename = {key: npzFile[key] for key in
+                           ['Rmesh', 'Zmesh', 'Br', 'Bz', 'Bmag', 'magneticFlux', 'psilim']}
 
     # These are all 2D arrays with regular spacing for r and z.
     Rmesh = npzFilename['Rmesh']
@@ -1606,6 +1605,8 @@ def b_field_interpolation(filenameEqdsk):
     BzInterpolator = sc.interpolate.RectBivariateSpline(z1D, r1D, Bz)
     BrInterpolator = sc.interpolate.RectBivariateSpline(z1D, r1D, Br)
     BmagInterpolator = sc.interpolate.RectBivariateSpline(z1D, r1D, Bmag)
+
+    loadedEqdsk = eqdskID
 
     return
 
@@ -1754,6 +1755,101 @@ def generate_detector_response(filenameEqdsk, filenameReactivity,
     
     return detResponseArr
 
+def compute_impact_parameter(job, detSize, bendRad, tubeAng, filenameEqdsk):
+    """
+    Average impact parameter of the tracks seen by a detector at a given angle.
+    This is purely a helper function used by detector_array_angle_optimization
+    to run things in parallel.
+
+    job is (detector position [m], detector angle [radians]).
+    """
+
+    detPos, detPhi = job
+
+    # Returns immediately if the worker already has this eqdsk loaded
+    b_field_interpolation(filenameEqdsk)
+
+    # Reuse the same random launches (relative to the detector) for every job, so
+    # that the sampling noise is common to the whole scan and does not move the
+    # minimum around.
+    np.random.seed(0)
+
+    tracks = generate_tracks_aperture(detPos = detPos,
+                                      detPhi = detPhi,
+                                      detSize = detSize,
+                                      bendRad = bendRad,
+                                      tubeAng = tubeAng,
+                                      numLaunchPos = 400,
+                                      numLaunchesPerPos = 10)
+
+    # No tracks make it through the opening, set to a large number
+    if len(tracks) == 0:
+        return 0.1
+
+    return np.average([np.min(np.sqrt(track[0]**2 + track[1]**2)) for track in tracks])
+
+def detector_array_angle_optimization(detPosArr, detSize, bendRad, tubeAng, filenameEqdsk):
+    """
+    This function finds the best angle for every detector in an array. See
+    detector_angle_optimization for the definition of best.
+
+    Every (detector, angle) pair is independent, so they are all run in parallel
+    as one flat list of jobs.
+
+    Parameters
+    ----------
+    detPosArr : np.array
+        Position of the center of each detector. [m]
+        Shape- (nDet, 3)
+    detSize : float
+        Size of the detectors (assume circular shape). [m^2]
+    bendRad : float
+        Bend radius of the collimating tubes. [m]
+    tubeAng : float
+        Angle subtended by the collimating tubes. [radians]
+    filenameEqdsk : string
+        Name/location of the eqdsk file.
+
+    Returns
+    -------
+    optimalAngleArr : np.array
+        Optimal angle of each detector. [deg]
+        Shape- (nDet,)
+    angleArr : np.array
+        Detector angles that were scanned. [deg]
+        Shape- (nAngle,)
+    impactParamArr : np.array
+        Average impact parameter for each detector and angle. [m]
+        Shape- (nDet, nAngle)
+    """
+
+    # Angle array
+    angleArr = np.arange(45, 90, 1)
+
+    # Load the magnetic field before starting the workers so that they inherit it
+    b_field_interpolation(filenameEqdsk)
+
+    jobs = [(detPos, detPhi) for detPos in detPosArr for detPhi in np.deg2rad(angleArr)]
+
+    worker = partial(compute_impact_parameter,
+                     detSize=detSize,
+                     bendRad=bendRad,
+                     tubeAng=tubeAng,
+                     filenameEqdsk=filenameEqdsk)
+
+    # Use at most 24 workers and half of the cores, since this is a shared machine
+    numWorkers = max(1, min(24, cpu_count()//2, len(jobs)))
+    print(f'Scanning {len(angleArr)} angles for {len(detPosArr)} detector(s) on {numWorkers} workers')
+    with Pool(numWorkers) as pool:
+        impactParams = pool.map(worker, jobs, chunksize=1)
+
+    impactParamArr = np.array(impactParams).reshape(len(detPosArr), len(angleArr))
+
+    # Calculate the optimal angles
+    optimalAngleArr = angleArr[np.argmin(impactParamArr, axis=1)].astype(float)
+
+    return optimalAngleArr, angleArr, impactParamArr
+
 def detector_angle_optimization(detPos, detSize, bendRad, tubeAng, filenameEqdsk, makeplot=False, return_scan=False):
     """
     This function generates particle tracks for a set of detector angles and finds the best one.
@@ -1790,47 +1886,9 @@ def detector_angle_optimization(detPos, detSize, bendRad, tubeAng, filenameEqdsk
         Only if return_scan. Average impact parameter at each angle. [m]
     """
 
-    # Angle array
-    angleArr = np.arange(45, 90, 2)
-    angleArrRad = (np.pi/180) * angleArr
-    # Impact parameter array
-    minImpactParams = np.zeros_like(angleArr, dtype=float)
-
-    # Generate the magnetic field variables
-    b_field_interpolation(filenameEqdsk)
-
-    # Go over each angle and generate the particle tracks
-    for i in range(len(angleArr)):
-
-        currTracks = generate_tracks_aperture(detPos = detPos, 
-                                              detPhi = angleArrRad[i], 
-                                              detSize = detSize, 
-                                              bendRad = bendRad, 
-                                              tubeAng = tubeAng,
-                                              numLaunchPos = 40,
-                                              numLaunchesPerPos = 40)
-
-        # Go over each track and get the impact parameter
-        impactParams = np.zeros(shape=len(currTracks))
-
-        for j in range(len(currTracks)):
-
-            # xy-positions
-            xPosArr = currTracks[j][0]
-            yPosArr = currTracks[j][1]
-
-            rPosArr = np.sqrt(xPosArr**2 + yPosArr**2)
-
-            impactParams[j] = np.min(rPosArr)
-
-        minImpactParams[i] = np.average(impactParams)
-
-    # Set all nan values to a large number
-    minImpactParams = np.nan_to_num(minImpactParams, nan=0.1)
-
-    # Calculate the optimal angle
-    minIdx = np.argmin(minImpactParams)
-    optimalAngle = int(angleArr[minIdx])
+    optimalAngleArr, angleArr, impactParamArr = detector_array_angle_optimization([detPos], detSize, bendRad, tubeAng, filenameEqdsk)
+    optimalAngle = int(optimalAngleArr[0])
+    minImpactParams = impactParamArr[0]
 
     if makeplot:
 

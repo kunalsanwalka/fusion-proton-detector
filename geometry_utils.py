@@ -4,13 +4,9 @@ Geometry helpers used by detector_instrument_function.py to check whether a
 particle track hits the vessel wall, the collimator opening/detector plane,
 or the plasma core.
 
-hit_detector and through_the_core are vectorized: instead of stepping
-through a track one timestep at a time in a Python loop (checking hit_vessel/
-line-plane-intersection/etc. per step), they evaluate the check across every
-timestep at once with numpy and pick out the first index where it's true.
-This is a straight port of the original per-step math (same formulas, same
-"first index wins" semantics) -- just batched, since the per-step Python
-loop was the actual cost, not the arithmetic itself.
+through_the_core and hit_detector are vectorized over both timesteps and
+particles: they take the whole batch of tracks from batch_particle_tracks and
+evaluate the check for every track at once.
 """
 
 import numpy as np
@@ -48,70 +44,63 @@ def hit_vessel(point):
     return False
 
 
-def through_the_core(particleTrack, coreRad):
+def through_the_core(tracks, coreRad):
     """
-    This function checks if the particle went through the core of the plasma as
-    defined by coreRad.
-    If the particle went through the core, it also returns the particle track
-    upto that point.
+    This function checks which particles went through the core of the plasma as
+    defined by coreRad, i.e. entered the core and then left it again.
 
     Parameters
     ----------
-    particleTrack : np.array
-        Single particle track data.
+    tracks : np.array
+        Particle tracks. Shape- (N, 6, timesteps)
     coreRad : float
         Radius of the core [m].
 
     Returns
     -------
-    throughTheCore : bool
-        Whether the particle went through the core.
-        True- The particle went through the core.
-        False- The particle did not go through the core.
-    coreTrack : np.array
-        Particle track data upto the point of leaving the core.
+    throughTheCore : np.array
+        Whether each particle went through the core. Shape- (N,)
+    trackLens : np.array
+        Number of timesteps upto (and including) the point of leaving the core.
+        Shape- (N,)
+        This is the full track for particles that did not go through the core.
     """
 
-    # Matches the original loop range: j in [0, len(particleTrack[0])-1)
-    numCheck = particleTrack.shape[1] - 1
-    if numCheck <= 0:
-        return False, []
+    numTimesteps = tracks.shape[2]
 
-    radPos = np.sqrt(particleTrack[0, :numCheck]**2 + particleTrack[1, :numCheck]**2)
+    # The last timestep is not checked
+    radPos = np.sqrt(tracks[:, 0, :-1]**2 + tracks[:, 1, :-1]**2)
 
-    # First index the particle enters the core
-    inCoreMask = radPos <= coreRad
-    if not np.any(inCoreMask):
-        return False, []
-    j1 = np.argmax(inCoreMask)
+    # Has the particle entered the core at or before this timestep?
+    enteredCore = np.logical_or.accumulate(radPos <= coreRad, axis=1)
 
-    # First index at/after j1 where it's back at or beyond coreRad
-    exitMask = radPos[j1:] >= coreRad
-    if not np.any(exitMask):
-        return False, []
-    j2 = j1 + np.argmax(exitMask)
+    # Timesteps where the particle is back at or beyond coreRad after entering
+    leftCore = enteredCore & (radPos >= coreRad)
 
-    coreTrack = particleTrack[:, :j2 + 1]
+    throughTheCore = np.any(leftCore, axis=1)
+    trackLens = np.where(throughTheCore, np.argmax(leftCore, axis=1) + 1, numTimesteps)
 
-    return True, coreTrack
+    return throughTheCore, trackLens
 
 
-def hit_detector(particleTrack, detPos, detNorm, detSize, epsilonPlane=1e-6, epsilonLine=1e-4):
+def hit_detector(tracks, detPos, detNorm, detSize, trackLens=None, epsilonPlane=1e-6, epsilonLine=1e-4):
     """
-    This function checks if the particle hits the detector.
-    If the particle hits the detector, this function also returns the position
-    and velocity at the time of the hit.
+    This function checks which particles hit the detector (or go through any
+    other circular opening) before they hit the vessel wall.
 
     Parameters
     ----------
-    particleTrack : np.array
-        Singple particle track data.
+    tracks : np.array
+        Particle tracks. Shape- (N, 6, timesteps)
     detPos : np.array
         Position of the center of the detector.
     detNorm : np.array
         Normal vector of the detector.
     detSize : float
         Size of the detector
+    trackLens : np.array, optional
+        Number of timesteps of each track to use. Shape- (N,)
+        Default = None (use the full tracks)
     epsilonPlane : float, optional
         Tolerance for how parallel the segment can be to the plane before
         it's treated as non-intersecting. Default 1e-6.
@@ -121,78 +110,57 @@ def hit_detector(particleTrack, detPos, detNorm, detSize, epsilonPlane=1e-6, eps
 
     Returns
     -------
-    detectorHit : bool
-        Whether the particle hit the detector.
-        True- The particle hit the detector.
-        False- The particle did not hit the detector.
-    hitPos : np.array
-        Position of the hit.
-        Default is [0,0,0]
-    hitVel : np.array
-        Velocity of the hit.
-        Default is [0,0,0]
-    hitTrack : np.array
-        Particle track upto the detector hit.
+    detectorHit : np.array
+        Whether each particle hit the detector. Shape- (N,)
     """
 
-    noHit = (False, np.array([0, 0, 0]), np.array([0, 0, 0]), [])
+    numTracks, _, numTimesteps = tracks.shape
 
-    # Matches the original loop range: j in [0, len(particleTrack[0])-1)
-    numCheck = particleTrack.shape[1] - 1
-    if numCheck <= 0:
-        return noHit
+    if trackLens is None:
+        trackLens = np.full(numTracks, numTimesteps)
 
-    points = particleTrack[0:3, :].T  # (numTimesteps, 3)
+    # (N, timesteps, 3)
+    points = tracks[:, 0:3, :].transpose(0, 2, 1)
 
-    # Vessel-wall check on each candidate point1 (indices 0..numCheck-1).
-    # The original loop breaks (stops considering any further j) the moment
-    # hit_vessel(point1) is True, so only indices before the first vessel
-    # hit are eligible.
-    r = np.sqrt(points[:numCheck, 0]**2 + points[:numCheck, 1]**2)
-    vesselHit = (r >= 0.45) | (np.abs(points[:numCheck, 2]) >= 1.44)
+    # Segment j goes from point j to point j+1. It is only checked if it is
+    # within the track and the particle has not hit the vessel wall by point j.
+    radPos = np.sqrt(points[:, :-1, 0]**2 + points[:, :-1, 1]**2)
+    vesselHit = (radPos >= 0.45) | (np.abs(points[:, :-1, 2]) >= 1.44)
+    validSegment = ~np.logical_or.accumulate(vesselHit, axis=1)
+    validSegment &= np.arange(numTimesteps - 1) < (trackLens[:, np.newaxis] - 1)
 
-    limit = np.argmax(vesselHit) if np.any(vesselHit) else numCheck
-    if limit <= 0:
-        return noHit
-
-    p0 = points[:limit]
-    p1 = points[1:limit + 1]
+    # Flat list of every segment to check and the track it belongs to
+    trackIdx, stepIdx = np.nonzero(validSegment)
+    p0 = points[trackIdx, stepIdx]
+    p1 = points[trackIdx, stepIdx + 1]
 
     with np.errstate(divide='ignore', invalid='ignore'):
 
-        # Line-plane intersection for every candidate segment at once
+        # Intersection of each segment with the detector plane
         u = p1 - p0
         dot = u @ detNorm
         validPlane = np.abs(dot) > epsilonPlane
 
         denom = np.where(validPlane, dot, 1.0)
-        w = p0 - detPos
-        fac = -(w @ detNorm) / denom
-        intPoints = p0 + u * fac[:, None]
+        fac = -((p0 - detPos) @ detNorm) / denom
+        intPoints = p0 + u * fac[:, np.newaxis]
 
-        # Distance from the intersection point to the segment (same formula
-        # as the original close_to_line, batched over rows)
+        # Distance from the intersection point to the segment
         lineVec = p0 - p1
         pntVec = p0 - intPoints
         lineLen = np.linalg.norm(lineVec, axis=1)
-        lineUnit = lineVec / lineLen[:, None]
-        pntVecScaled = pntVec / lineLen[:, None]
+        lineUnit = lineVec / lineLen[:, np.newaxis]
+        pntVecScaled = pntVec / lineLen[:, np.newaxis]
         t = np.clip(np.einsum('ij,ij->i', lineUnit, pntVecScaled), 0.0, 1.0)
-        nearest = lineVec * t[:, None]
+        nearest = lineVec * t[:, np.newaxis]
         onLine = np.linalg.norm(nearest - pntVec, axis=1) <= epsilonLine
 
     # Distance from the intersection point to the detector center
-    distLim = np.sqrt(detSize / np.pi)
-    onDetector = np.linalg.norm(intPoints - detPos, axis=1) <= distLim
+    detRad = np.sqrt(detSize / np.pi)
+    onDetector = np.linalg.norm(intPoints - detPos, axis=1) <= detRad
 
-    hitMask = validPlane & onLine & onDetector
-    if not np.any(hitMask):
-        return noHit
+    # A track hits the detector if any of its segments do
+    detectorHit = np.zeros(numTracks, dtype=bool)
+    detectorHit[trackIdx[validPlane & onLine & onDetector]] = True
 
-    j = np.argmax(hitMask)  # first (earliest in time) valid hit
-
-    hitPos = intPoints[j]
-    hitVel = particleTrack[3:, j]
-    hitTrack = particleTrack[:, j + 1]
-
-    return True, hitPos, hitVel, hitTrack
+    return detectorHit
